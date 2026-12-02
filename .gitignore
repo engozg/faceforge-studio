@@ -1,0 +1,11 @@
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+bin/ffmpeg
+vendor/

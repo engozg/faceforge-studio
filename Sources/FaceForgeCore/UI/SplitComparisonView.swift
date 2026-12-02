@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import LiveSwapCore
 
 /// Fare ile sürüklenebilen etkileşimli Önce / Sonra bölünmüş kare karşılaştırma görünümü.
 public final class SplitComparisonView: NSView {
@@ -22,6 +23,7 @@ public final class SplitComparisonView: NSView {
     }
 
     private var isDraggingDivider = false
+    private var languageObserver: NSObjectProtocol?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -31,6 +33,21 @@ public final class SplitComparisonView: NSView {
         layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 1.0).cgColor
         layer?.borderWidth = 1.0
         layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        languageObserver = NotificationCenter.default.addObserver(
+            forName: .appLanguageDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.needsDisplay = true
+            }
+        }
+    }
+
+    deinit {
+        if let languageObserver {
+            NotificationCenter.default.removeObserver(languageObserver)
+        }
     }
 
     public required init?(coder: NSCoder) {
@@ -83,19 +100,19 @@ public final class SplitComparisonView: NSView {
             knobRing.lineWidth = 2.0
             knobRing.stroke()
 
-            drawCornerTag("ÖNCE", at: CGPoint(x: drawRect.minX + 10, y: drawRect.minY + 10))
-            drawCornerTag("SONRA", at: CGPoint(x: drawRect.maxX - 74, y: drawRect.minY + 10))
+            drawCornerTag(L("studio.split.before"), at: CGPoint(x: drawRect.minX + 10, y: drawRect.minY + 10))
+            drawCornerTag(L("studio.split.after"), at: CGPoint(x: drawRect.maxX - 74, y: drawRect.minY + 10))
         } else if let before = beforeImage {
             before.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
-            drawCornerTag("ORİJİNAL KARE", at: CGPoint(x: drawRect.minX + 10, y: drawRect.minY + 10))
+            drawCornerTag(L("studio.split.original"), at: CGPoint(x: drawRect.minX + 10, y: drawRect.minY + 10))
         } else if let after = afterImage {
             after.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
-            drawCornerTag("SONRA", at: CGPoint(x: drawRect.maxX - 74, y: drawRect.minY + 10))
+            drawCornerTag(L("studio.split.after"), at: CGPoint(x: drawRect.maxX - 74, y: drawRect.minY + 10))
         }
     }
 
     private func drawEmptyPlaceholder() {
-        let msg = "Sol panelden video ve kaynak fotoğraf seçip\n'Bu Kareyi Önizle' düğmesine tıklayın" as NSString
+        let msg = L("studio.split.empty") as NSString
         let para = NSMutableParagraphStyle()
         para.alignment = .center
         let attrs: [NSAttributedString.Key: Any] = [

@@ -1,9 +1,10 @@
 import AppKit
 import Foundation
+import LiveSwapCore
 import Testing
 @testable import FaceForgeCore
 
-@Suite("FaceForge Studio Çekirdek ve Arayüz Testleri")
+@Suite("FaceForge Studio Çekirdek ve Arayüz Testleri", .serialized)
 struct StudioCoreTests {
     private func makeSolidImage(size: NSSize, color: NSColor) -> NSImage {
         let img = NSImage(size: size)
@@ -114,6 +115,10 @@ struct StudioCoreTests {
     @Test("Fotoğraf modu geçişi düğmeleri ve pencere düzenini bozmaz")
     func testPhotoModeToggleUpdatesButtonsAndPreservesLayout() {
         _ = NSApplication.shared
+        let previous = LocalizationManager.shared.currentLanguage
+        LocalizationManager.shared.setLanguage(.tr, persist: false)
+        defer { LocalizationManager.shared.setLanguage(previous, persist: false) }
+
         let win = StudioMainWindow(autoBootBackend: false)
         win.contentView?.layoutSubtreeIfNeeded()
 
@@ -160,6 +165,33 @@ struct StudioCoreTests {
         #expect(win.isLiveModeForTesting == false)
         #expect(win.isLiveWorkspaceHiddenForTesting == true)
         #expect(win.viewportFrameForTesting.width >= 440)
+
+        win.close()
+    }
+
+    @MainActor
+    @Test("6 dil anlık geçişi FaceForge Studio pencere, düğme ve düzenini korur")
+    func testMultiLanguageSwitchUpdatesStudioWindowAndPreservesLayout() async {
+        _ = NSApplication.shared
+        let previous = LocalizationManager.shared.currentLanguage
+        defer { LocalizationManager.shared.setLanguage(previous, persist: false) }
+
+        LocalizationManager.shared.setLanguage(.tr, persist: false)
+        let win = StudioMainWindow(autoBootBackend: false)
+        win.contentView?.layoutSubtreeIfNeeded()
+
+        for lang in [AppLanguage.en, .de, .es, .fr, .it, .tr] {
+            LocalizationManager.shared.setLanguage(lang, persist: false)
+            await Task.yield()
+            win.contentView?.layoutSubtreeIfNeeded()
+
+            #expect(win.title == LocalizationManager.shared.text("studio.window.title", language: lang))
+            #expect(win.previewButtonTitleForTesting == LocalizationManager.shared.text("studio.btn.preview_video", language: lang))
+            #expect(win.renderButtonTitleForTesting == LocalizationManager.shared.text("studio.btn.render_video", language: lang))
+            #expect(win.leftPaneFrameForTesting.width == 280)
+            #expect(win.rightPaneFrameForTesting.width == 340)
+            #expect(win.viewportFrameForTesting.width >= 440)
+        }
 
         win.close()
     }

@@ -35,7 +35,24 @@ public final class StudioMainWindow: NSWindow {
     private var leftPaneView = NSView()
     private var centerPaneView = NSView()
     private var rightPaneView = NSView()
-    private let liveWorkspaceView = LiveCameraWorkspaceView(autoBootBackend: false)
+    private let liveWorkspaceView = LiveCameraWorkspaceView(autoBootBackend: false, showLanguagePicker: false)
+    private let languageController = CompactLanguagePopupController()
+    private var localizationUpdaters: [@MainActor () -> Void] = []
+    private var languageObserver: NSObjectProtocol?
+    private var backendReadyPort: Int?
+    private var lipsyncAvailability: (muse: Bool, latent: Bool)?
+    private var lastJobStatusKind: StudioJobStatusKind = .readyDefault
+
+    private enum StudioJobStatusKind {
+        case readyDefault
+        case decodeFallback
+        case analyzingPhoto
+        case analyzedPhoto(Int)
+        case analyzingVideo
+        case analyzedVideo(Int)
+        case cancelled
+        case other
+    }
 
     public var viewportFrameForTesting: NSRect { comparisonView.frame }
     public var leftPaneFrameForTesting: NSRect { leftPaneView.frame }
@@ -61,30 +78,30 @@ public final class StudioMainWindow: NSWindow {
 
     // Üst kontroller
     private let statusDot = NSView()
-    private let statusLabel = NSTextField(labelWithString: "AI Motoru Başlatılıyor...")
+    private let statusLabel = NSTextField(labelWithString: L("studio.status.booting"))
     private lazy var modeSegment = NSSegmentedControl(
-        labels: ["🎬 Video Modu", "📸 Fotoğraf Modu", "📷 Canlı Kamera"],
+        labels: [L("studio.tab.video"), L("studio.tab.photo"), L("studio.tab.live")],
         trackingMode: .selectOne,
         target: self,
         action: #selector(modeSegmentChanged)
     )
-    private let previewBtn = NSButton(title: "Bu Kareyi Önizle", target: nil, action: nil)
-    private let renderBtn = NSButton(title: "Videoyu Dışa Aktar", target: nil, action: nil)
-    private let cancelBtn = NSButton(title: "İptal", target: nil, action: nil)
+    private let previewBtn = NSButton(title: L("studio.btn.preview_video"), target: nil, action: nil)
+    private let renderBtn = NSButton(title: L("studio.btn.render_video"), target: nil, action: nil)
+    private let cancelBtn = NSButton(title: L("common.cancel"), target: nil, action: nil)
 
     // Sol panel: Kaynaklar ve Kişiler
-    private let sourceCountLabel = NSTextField(labelWithString: "0 referans yüz seçili")
+    private let sourceCountLabel = NSTextField(labelWithString: L("studio.lbl.source_count_zero"))
     private let sourceThumbsStack = NSStackView()
-    private let videoInfoLabel = NSTextField(labelWithString: "Video veya fotoğraf seçilmedi")
-    private lazy var analyzeTargetBtn = makeActionButton("Videodaki Kişileri Tara", symbol: "person.2.viewfinder", action: #selector(analyzeTargetClicked))
+    private let videoInfoLabel = NSTextField(labelWithString: L("studio.lbl.media_empty"))
+    private lazy var analyzeTargetBtn = makeActionButtonKey("studio.btn.analyze_video", symbol: "person.2.viewfinder", action: #selector(analyzeTargetClicked))
     private let clustersStack = NSStackView()
 
     // Orta panel: Önce / Sonra ve Zaman Çizelgesi
     private let comparisonView = SplitComparisonView(frame: .zero)
     private let frameSlider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
-    private let frameInfoLabel = NSTextField(labelWithString: "Kare: 0 / 0 • Süre: —")
+    private let frameInfoLabel = NSTextField(labelWithString: L("studio.frame.empty"))
     private let progressBar = NSProgressIndicator()
-    private let jobStatsLabel = NSTextField(labelWithString: "Hazır — Apple M5 Max (CoreML + MPS + VideoToolbox)")
+    private let jobStatsLabel = NSTextField(labelWithString: L("studio.job.ready_default"))
 
     // Sağ panel: Motorlar & Ayarlar
     private let swapperPopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -104,7 +121,7 @@ public final class StudioMainWindow: NSWindow {
     private let restorerBlendSlider = NSSlider(value: 0.80, minValue: 0.0, maxValue: 1.0, target: nil, action: nil)
     private let codeformerWeightSlider = NSSlider(value: 0.70, minValue: 0.0, maxValue: 1.0, target: nil, action: nil)
     private let ageSlider = NSSlider(value: 0, minValue: -25, maxValue: 40, target: nil, action: nil)
-    private let ageValueLabel = NSTextField(labelWithString: "0 yıl")
+    private let ageValueLabel = NSTextField(labelWithString: Lf("studio.age.years", 0))
     private let expressionSlider = NSSlider(value: 0.0, minValue: 0.0, maxValue: 1.0, target: nil, action: nil)
 
     private let landmarker68Switch = NSSwitch()
@@ -117,65 +134,81 @@ public final class StudioMainWindow: NSWindow {
     private let poissonBlendSwitch = NSSwitch()
     private let temporalSwitch = NSSwitch()
 
-    private let lipsyncStatusLabel = NSTextField(labelWithString: "MuseTalk / LatentSync durumu kontrol ediliyor...")
+    private let lipsyncStatusLabel = NSTextField(labelWithString: L("studio.lipsync.checking"))
 
-    private let swapperIDs = [
-        ("hyperswap_1a_256", "HyperSwap 1A (256px • Doğal)"),
-        ("hyperswap_1b_256", "HyperSwap 1B (256px • Kimlik)"),
-        ("hyperswap_1c_256", "HyperSwap 1C (256px • Dengeli)"),
-        ("alphaface_256", "AlphaFace (256px • Zor Açı/Profil)"),
-        ("ghost_1_256", "Ghost 1 (256px • Doğal Işık)"),
-        ("simswap_512", "SimSwap (512px • Ultra Net)"),
-        ("uniface_256", "UniFace (256px • FFHQ)"),
-        ("inswapper_128", "InSwapper (128px • Çok Hızlı)")
-    ]
+    private var swapperIDs: [(String, String)] {
+        [
+            ("hyperswap_1a_256", L("studio.opt.swapper.hyperswap_1a")),
+            ("hyperswap_1b_256", L("studio.opt.swapper.hyperswap_1b")),
+            ("hyperswap_1c_256", L("studio.opt.swapper.hyperswap_1c")),
+            ("alphaface_256", L("studio.opt.swapper.alphaface")),
+            ("ghost_1_256", L("studio.opt.swapper.ghost_1")),
+            ("simswap_512", L("studio.opt.swapper.simswap_512")),
+            ("uniface_256", L("studio.opt.swapper.uniface")),
+            ("inswapper_128", L("studio.opt.swapper.inswapper"))
+        ]
+    }
 
-    private let pixelBoostIDs = [
-        ("512x512", "512×512 (Önerilen)"),
-        ("768x768", "768×768 (Yüksek Detay)"),
-        ("1024x1024", "1024×1024 (Ultra HD)"),
-        ("1x", "1× Model Boyutu (Hızlı)")
-    ]
+    private var pixelBoostIDs: [(String, String)] {
+        [
+            ("512x512", L("studio.opt.boost.512")),
+            ("768x768", L("studio.opt.boost.768")),
+            ("1024x1024", L("studio.opt.boost.1024")),
+            ("1x", L("studio.opt.boost.1x"))
+        ]
+    }
 
-    private let detectorIDs = [
-        ("buffalo_l", "Buffalo-L / SCRFD (En İyi Doğruluk)"),
-        ("yunet", "YuNet (Hafif / Hızlı)")
-    ]
+    private var detectorIDs: [(String, String)] {
+        [
+            ("buffalo_l", L("studio.opt.detector.buffalo_l")),
+            ("yunet", L("studio.opt.detector.yunet"))
+        ]
+    }
 
-    private let xsegModeIDs = [
-        ("ensemble", "XSeg Ensemble (1+2+3 Birleşik)"),
-        ("xseg_1", "XSeg v1 (Hızlı)"),
-        ("xseg_2", "XSeg v2 (Detaylı)"),
-        ("xseg_3", "XSeg v3 (İnce Ayrıntı)"),
-        ("none", "Kapalı")
-    ]
+    private var xsegModeIDs: [(String, String)] {
+        [
+            ("ensemble", L("studio.opt.xseg.ensemble")),
+            ("xseg_1", L("studio.opt.xseg.1")),
+            ("xseg_2", L("studio.opt.xseg.2")),
+            ("xseg_3", L("studio.opt.xseg.3")),
+            ("none", L("studio.opt.xseg.none"))
+        ]
+    }
 
-    private let bisenetModelIDs = [
-        ("bisenet_34", "BiSeNet ResNet-34 (Hassas)"),
-        ("bisenet_18", "BiSeNet ResNet-18 (Hızlı)")
-    ]
+    private var bisenetModelIDs: [(String, String)] {
+        [
+            ("bisenet_34", L("studio.opt.bisenet.34")),
+            ("bisenet_18", L("studio.opt.bisenet.18"))
+        ]
+    }
 
-    private let areaMaskIDs = [
-        ("full", "Tam Yüz"),
-        ("upper_face", "Üst Yüz (Göz & Alın)"),
-        ("lower_face", "Alt Yüz (Yanak & Çene)"),
-        ("mouth_only", "Yalnız Ağız")
-    ]
+    private var areaMaskIDs: [(String, String)] {
+        [
+            ("full", L("studio.opt.area.full")),
+            ("upper_face", L("studio.opt.area.upper")),
+            ("lower_face", L("studio.opt.area.lower")),
+            ("mouth_only", L("studio.opt.area.mouth"))
+        ]
+    }
 
-    private let restorerIDs = [
-        ("codeformer", "CodeFormer (512px • En Dengeli)"),
-        ("gpen_bfr_1024", "GPEN-BFR 1024 (Ultra HD)"),
-        ("restoreformer_pp", "RestoreFormer++ (Doğal Doku)"),
-        ("gpen_bfr_512", "GPEN-BFR 512 (Hızlı CoreML)"),
-        ("keep_video", "KEEP (Video-Aware MPS)"),
-        ("gfpgan_1.4", "GFPGAN v1.4 (CoreML)"),
-        ("none", "Kapalı")
-    ]
+    private var restorerIDs: [(String, String)] {
+        [
+            ("codeformer", L("studio.opt.restorer.codeformer")),
+            ("gpen_bfr_1024", L("studio.opt.restorer.gpen1024")),
+            ("restoreformer_pp", L("studio.opt.restorer.restoreformer")),
+            ("gpen_bfr_512", L("studio.opt.restorer.gpen512")),
+            ("keep_video", L("studio.opt.restorer.keep")),
+            ("gfpgan_1.4", L("studio.opt.restorer.gfpgan")),
+            ("none", L("studio.opt.restorer.none"))
+        ]
+    }
 
-    private let encoderIDs = [
-        ("h264_videotoolbox", "H.264 Hardware (VideoToolbox)"),
-        ("hevc_videotoolbox", "HEVC / H.265 (VideoToolbox)")
-    ]
+    private var encoderIDs: [(String, String)] {
+        [
+            ("h264_videotoolbox", L("studio.opt.encoder.h264")),
+            ("hevc_videotoolbox", L("studio.opt.encoder.hevc"))
+        ]
+    }
 
     public init(autoBootBackend: Bool = true) {
         let initialSize = NSSize(width: 1280, height: 840)
@@ -185,7 +218,7 @@ public final class StudioMainWindow: NSWindow {
             backing: .buffered,
             defer: false
         )
-        title = "FaceForge Studio — Apple Silicon AI Video Face-Swap"
+        title = L("studio.window.title")
         minSize = NSSize(width: 1120, height: 720)
         appearance = NSAppearance(named: .darkAqua)
         titlebarAppearsTransparent = true
@@ -193,10 +226,28 @@ public final class StudioMainWindow: NSWindow {
         isReleasedWhenClosed = false
 
         buildUI(initialSize: initialSize)
+        applyLocalization()
+
+        languageObserver = NotificationCenter.default.addObserver(
+            forName: .appLanguageDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.applyLocalization()
+            }
+        }
+
         setContentSize(initialSize)
         center()
         if autoBootBackend {
             bootBackend()
+        }
+    }
+
+    deinit {
+        if let languageObserver {
+            NotificationCenter.default.removeObserver(languageObserver)
         }
     }
 
@@ -302,7 +353,7 @@ public final class StudioMainWindow: NSWindow {
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
-        let row = NSStackView(views: [titleLbl, statusDot, statusLabel, spacer, modeSegment, previewBtn, cancelBtn, renderBtn])
+        let row = NSStackView(views: [titleLbl, statusDot, statusLabel, spacer, modeSegment, previewBtn, cancelBtn, renderBtn, languageController.popup])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 10
@@ -322,9 +373,9 @@ public final class StudioMainWindow: NSWindow {
     private func buildLeftSourceAndPersonsPane() -> NSView {
         let panel = makeGlassPanel()
 
-        let pickVideoBtn = makeActionButton("Hedef Video Seç (.mp4 / .mov)", symbol: "film", action: #selector(pickVideoClicked))
-        let pickPhotoBtn = makeActionButton("Hedef Fotoğraf Seç (.png / .jpg / .heic)", symbol: "photo", action: #selector(pickTargetPhotoClicked))
-        let pickSourcesBtn = makeActionButton("Kaynak Yüz Ekle (Çoklu Açı)", symbol: "person.crop.circle.badge.plus", action: #selector(pickSourcesClicked))
+        let pickVideoBtn = makeActionButtonKey("studio.btn.pick_video", symbol: "film", action: #selector(pickVideoClicked))
+        let pickPhotoBtn = makeActionButtonKey("studio.btn.pick_photo", symbol: "photo", action: #selector(pickTargetPhotoClicked))
+        let pickSourcesBtn = makeActionButtonKey("studio.btn.pick_sources", symbol: "person.crop.circle.badge.plus", action: #selector(pickSourcesClicked))
 
         videoInfoLabel.font = .systemFont(ofSize: 11.5)
         videoInfoLabel.textColor = .secondaryLabelColor
@@ -359,9 +410,10 @@ public final class StudioMainWindow: NSWindow {
         ])
         rebuildSourceThumbnails()
 
-        let personsHeader = NSTextField(labelWithString: "Tespit Edilen Kişiler (A→X, B→Y)")
+        let personsHeader = NSTextField(labelWithString: L("studio.sec.persons"))
         personsHeader.font = .systemFont(ofSize: 12.5, weight: .semibold)
         personsHeader.textColor = .white
+        localizationUpdaters.append { personsHeader.stringValue = L("studio.sec.persons") }
 
         clustersStack.orientation = .vertical
         clustersStack.alignment = .width
@@ -386,10 +438,10 @@ public final class StudioMainWindow: NSWindow {
             doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
         ])
 
-        setClustersPlaceholder("Video veya fotoğraf tarandığında sahnedeki benzersiz kişiler burada listelenir.")
+        setClustersPlaceholder(L("studio.clusters.empty_default"))
 
         let headerStack = NSStackView(views: [
-            makeSectionHeader("1. Medya ve Kimlikler", symbol: "photo.stack"),
+            makeSectionHeaderKey("studio.sec.media", symbol: "photo.stack"),
             pickVideoBtn,
             pickPhotoBtn,
             videoInfoLabel,
@@ -528,8 +580,8 @@ public final class StudioMainWindow: NSWindow {
         lipsyncStatusLabel.maximumNumberOfLines = 2
         lipsyncStatusLabel.preferredMaxLayoutWidth = 300
 
-        let downloadMuseBtn = makeActionButton("MuseTalk v1.5 İndir (3.2 GB)", symbol: "arrow.down.circle", action: #selector(downloadMuseTalkClicked))
-        let downloadLatentBtn = makeActionButton("LatentSync 1.5 İndir (4.8 GB)", symbol: "arrow.down.circle", action: #selector(downloadLatentSyncClicked))
+        let downloadMuseBtn = makeActionButtonKey("studio.btn.dl_musetalk", symbol: "arrow.down.circle", action: #selector(downloadMuseTalkClicked))
+        let downloadLatentBtn = makeActionButtonKey("studio.btn.dl_latentsync", symbol: "arrow.down.circle", action: #selector(downloadLatentSyncClicked))
 
         let scroll = NSScrollView()
         scroll.drawsBackground = false
@@ -540,44 +592,44 @@ public final class StudioMainWindow: NSWindow {
         doc.translatesAutoresizingMaskIntoConstraints = false
 
         let form = NSStackView(views: [
-            makeSectionHeader("2. Yüz Değiştirme & Çözünürlük", symbol: "wand.and.stars"),
-            labeledRow("Swap Motoru", swapperPopup),
-            labeledRow("Pixel Boost", pixelBoostPopup),
-            labeledRow("Kimlik Dengesi", identitySlider),
-            labeledRow("Yüz Dedektörü", detectorPopup),
-            switchRow("68→5 Hassas Landmark", landmarker68Switch),
+            makeSectionHeaderKey("studio.sec.swap", symbol: "wand.and.stars"),
+            labeledRowKey("studio.lbl.swapper", swapperPopup),
+            labeledRowKey("studio.lbl.pixel_boost", pixelBoostPopup),
+            labeledRowKey("studio.lbl.identity", identitySlider),
+            labeledRowKey("studio.lbl.detector", detectorPopup),
+            switchRowKey("studio.sw.landmarker68", landmarker68Switch),
             makeSeparator(),
-            makeSectionHeader("3. Maske, Renk & Stabilizasyon", symbol: "face.dashed"),
-            labeledRow("Oklüzyon (XSeg)", xsegModePopup),
-            labeledRow("BiSeNet Parser", bisenetModelPopup),
-            switchRow("BiSeNet Yüz Maskesi", bisenetSwitch),
-            switchRow("Gözlük Çerçevesini Koru", glassesSwitch),
-            switchRow("Hedef Gözlerini Koru", eyesSwitch),
-            switchRow("Hedef Ağzını Koru", mouthSwitch),
-            labeledRow("Alan Maskesi", areaMaskPopup),
-            switchRow("SAM 2.1 Zor Sahne", sam2Switch),
-            labeledRow("Kenar Boşluğu (%)", paddingSlider),
-            labeledRow("Kenar Yumuşatma", featherSlider),
-            switchRow("Cilt LAB Renk Uyumu", labColorSwitch),
-            labeledRow("Renk Uyumu Gücü", labStrengthSlider),
-            switchRow("Poisson Harmanlama (Doğal Işık)", poissonBlendSwitch),
-            labeledRow("Keskinleştirme", sharpenSlider),
-            switchRow("One-Euro Stabilizasyon", temporalSwitch),
+            makeSectionHeaderKey("studio.sec.mask", symbol: "face.dashed"),
+            labeledRowKey("studio.lbl.xseg", xsegModePopup),
+            labeledRowKey("studio.lbl.bisenet_parser", bisenetModelPopup),
+            switchRowKey("studio.sw.bisenet", bisenetSwitch),
+            switchRowKey("studio.sw.glasses", glassesSwitch),
+            switchRowKey("studio.sw.eyes", eyesSwitch),
+            switchRowKey("studio.sw.mouth", mouthSwitch),
+            labeledRowKey("studio.lbl.area_mask", areaMaskPopup),
+            switchRowKey("studio.sw.sam2", sam2Switch),
+            labeledRowKey("studio.lbl.padding", paddingSlider),
+            labeledRowKey("studio.lbl.feather", featherSlider),
+            switchRowKey("studio.sw.lab", labColorSwitch),
+            labeledRowKey("studio.lbl.lab_strength", labStrengthSlider),
+            switchRowKey("studio.sw.poisson", poissonBlendSwitch),
+            labeledRowKey("studio.lbl.sharpen", sharpenSlider),
+            switchRowKey("studio.sw.temporal", temporalSwitch),
             makeSeparator(),
-            makeSectionHeader("4. FFHQ 512/1024 Restorasyon", symbol: "sparkles"),
-            labeledRow("Restorasyon", restorerPopup),
-            labeledRow("CodeFormer Sadakat", codeformerWeightSlider),
-            labeledRow("Karışım Oranı", restorerBlendSlider),
+            makeSectionHeaderKey("studio.sec.restorer", symbol: "sparkles"),
+            labeledRowKey("studio.lbl.restorer", restorerPopup),
+            labeledRowKey("studio.lbl.cf_weight", codeformerWeightSlider),
+            labeledRowKey("studio.lbl.restorer_blend", restorerBlendSlider),
             makeSeparator(),
-            makeSectionHeader("5. Yaratıcı Ek Modüller", symbol: "slider.horizontal.3"),
-            labeledRow("FRAN Yaş", NSStackView(views: [ageSlider, ageValueLabel])),
-            labeledRow("LivePortrait İfade", expressionSlider),
+            makeSectionHeaderKey("studio.sec.creative", symbol: "slider.horizontal.3"),
+            labeledRowKey("studio.lbl.age", NSStackView(views: [ageSlider, ageValueLabel])),
+            labeledRowKey("studio.lbl.expression", expressionSlider),
             makeSeparator(),
-            makeSectionHeader("6. Dudak Senkronu & Çıktı", symbol: "waveform"),
+            makeSectionHeaderKey("studio.sec.lipsync", symbol: "waveform"),
             lipsyncStatusLabel,
             downloadMuseBtn,
             downloadLatentBtn,
-            labeledRow("Video Kodlayıcı", encoderPopup)
+            labeledRowKey("studio.lbl.encoder", encoderPopup)
         ])
         form.orientation = .vertical
         form.alignment = .width
@@ -620,12 +672,13 @@ public final class StudioMainWindow: NSWindow {
         return v
     }
 
-    private func makeSectionHeader(_ text: String, symbol: String) -> NSView {
+    private func makeSectionHeaderKey(_ key: String, symbol: String) -> NSView {
         let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         icon.contentTintColor = .controlAccentColor
-        let lbl = NSTextField(labelWithString: text)
+        let lbl = NSTextField(labelWithString: L(key))
         lbl.font = .systemFont(ofSize: 12.5, weight: .bold)
         lbl.textColor = .white
+        localizationUpdaters.append { lbl.stringValue = L(key) }
         let row = NSStackView(views: [icon, lbl, NSView()])
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -633,11 +686,12 @@ public final class StudioMainWindow: NSWindow {
         return row
     }
 
-    private func makeActionButton(_ title: String, symbol: String, action: Selector) -> NSButton {
-        let btn = NSButton(title: " \(title)", target: self, action: action)
+    private func makeActionButtonKey(_ key: String, symbol: String, action: Selector) -> NSButton {
+        let btn = NSButton(title: " \(L(key))", target: self, action: action)
         btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         btn.imagePosition = .imageLeading
         btn.bezelStyle = .rounded
+        localizationUpdaters.append { btn.title = " \(L(key))" }
         return btn
     }
 
@@ -647,11 +701,13 @@ public final class StudioMainWindow: NSWindow {
         return box
     }
 
-    private func switchRow(_ title: String, _ toggle: NSSwitch) -> NSView {
-        let lbl = NSTextField(labelWithString: title)
+    private func switchRowKey(_ key: String, _ toggle: NSSwitch) -> NSView {
+        let lbl = NSTextField(labelWithString: L(key))
         lbl.font = .systemFont(ofSize: 12)
         lbl.textColor = .labelColor
+        lbl.lineBreakMode = .byTruncatingTail
         lbl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        localizationUpdaters.append { lbl.stringValue = L(key) }
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
@@ -661,12 +717,14 @@ public final class StudioMainWindow: NSWindow {
         return row
     }
 
-    private func labeledRow(_ title: String, _ control: NSView) -> NSView {
-        let lbl = NSTextField(labelWithString: title)
+    private func labeledRowKey(_ key: String, _ control: NSView) -> NSView {
+        let lbl = NSTextField(labelWithString: L(key))
         lbl.font = .systemFont(ofSize: 12)
         lbl.textColor = .labelColor
+        lbl.lineBreakMode = .byTruncatingTail
         lbl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+        localizationUpdaters.append { lbl.stringValue = L(key) }
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
@@ -682,12 +740,15 @@ public final class StudioMainWindow: NSWindow {
         return row
     }
 
-    private func populatePopup(_ popup: NSPopUpButton, items: [(String, String)]) {
+    private func populatePopup(_ popup: NSPopUpButton, items: [(String, String)], preserveSelection: Bool = false) {
+        let savedIdx = preserveSelection ? max(0, popup.indexOfSelectedItem) : 0
         popup.removeAllItems()
         for (_, label) in items {
             popup.addItem(withTitle: label)
         }
-        popup.selectItem(at: 0)
+        if popup.numberOfItems > 0 {
+            popup.selectItem(at: min(savedIdx, popup.numberOfItems - 1))
+        }
     }
 
     private func selectedID(_ popup: NSPopUpButton, from items: [(String, String)]) -> String {
@@ -715,7 +776,7 @@ public final class StudioMainWindow: NSWindow {
         }
 
         if sourceImageURLs.isEmpty {
-            let hint = NSTextField(labelWithString: "Seçilen kaynak yüz küçük resimleri burada görünür")
+            let hint = NSTextField(labelWithString: L("studio.lbl.thumbs_empty"))
             hint.font = .systemFont(ofSize: 10.5)
             hint.textColor = .tertiaryLabelColor
             sourceThumbsStack.addArrangedSubview(hint)
@@ -787,14 +848,15 @@ public final class StudioMainWindow: NSWindow {
                 if self.videoAnalysis == nil {
                     self.frameSlider.minValue = 0
                     self.frameSlider.maxValue = Double(max(1, totalFrames - 1))
-                    self.frameInfoLabel.stringValue = String(format: "Kare: %d / %d • %.1f sn", clampedIdx, totalFrames, durationSec)
+                    self.frameInfoLabel.stringValue = Lf("studio.frame.video_dur", clampedIdx, totalFrames, durationSec)
                 } else {
-                    self.frameInfoLabel.stringValue = String(format: "Kare: %d / %d • %.2f sn", clampedIdx, totalFrames, targetSec)
+                    self.frameInfoLabel.stringValue = Lf("studio.frame.video_pos", clampedIdx, totalFrames, targetSec)
                 }
                 self.comparisonView.beforeImage = img
             } catch {
                 if !Task.isCancelled {
-                    self?.jobStatsLabel.stringValue = "Video karesi çözülemedi; AI arka uç ile önizleme yapabilirsiniz."
+                    self?.lastJobStatusKind = .decodeFallback
+                    self?.jobStatsLabel.stringValue = L("studio.job.decode_fallback")
                 }
             }
         }
@@ -809,18 +871,30 @@ public final class StudioMainWindow: NSWindow {
                 let modelsResp = try await client.fetchModels()
                 await MainActor.run {
                     self.statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-                    self.statusLabel.stringValue = "AI Motoru Hazır (Port \(self.client.port) • CoreML + MPS)"
+                    self.backendReadyPort = self.client.port
+                    self.statusLabel.stringValue = Lf("studio.status.ready", self.client.port)
                     let museReady = modelsResp.models.first(where: { $0.id == "musetalk" })?.available ?? false
                     let latentReady = modelsResp.models.first(where: { $0.id == "latentsync" })?.available ?? false
-                    self.lipsyncStatusLabel.stringValue = "MuseTalk: \(museReady ? "Hazır" : "İndirilebilir") • LatentSync: \(latentReady ? "Hazır" : "İndirilebilir")"
+                    self.lipsyncAvailability = (museReady, latentReady)
+                    self.updateLipsyncStatusLabel()
                     self.liveWorkspaceView.syncWithAlreadyRunningBackend()
                 }
             } catch {
                 await MainActor.run {
                     self.statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-                    self.statusLabel.stringValue = "Motor Hatası: \(error.localizedDescription)"
+                    self.statusLabel.stringValue = Lf("studio.status.error", error.localizedDescription)
                 }
             }
+        }
+    }
+
+    private func updateLipsyncStatusLabel() {
+        if let avail = lipsyncAvailability {
+            let museTxt = avail.muse ? L("studio.lipsync.ready") : L("studio.lipsync.downloadable")
+            let latentTxt = avail.latent ? L("studio.lipsync.ready") : L("studio.lipsync.downloadable")
+            lipsyncStatusLabel.stringValue = Lf("studio.lipsync.status", museTxt, latentTxt)
+        } else {
+            lipsyncStatusLabel.stringValue = L("studio.lipsync.checking")
         }
     }
 
@@ -872,9 +946,9 @@ public final class StudioMainWindow: NSWindow {
         renderBtn.isHidden = false
 
         if photoMode {
-            previewBtn.title = "Fotoğrafı Önizle"
-            renderBtn.title = "Fotoğrafı Kaydet (.png / .jpg)"
-            analyzeTargetBtn.title = " Fotoğraftaki Kişileri Tara"
+            previewBtn.title = L("studio.btn.preview_photo")
+            renderBtn.title = L("studio.btn.render_photo")
+            analyzeTargetBtn.title = " \(L("studio.btn.analyze_photo"))"
             frameSlider.isEnabled = false
 
             if let photoURL = selectedTargetPhotoURL {
@@ -883,24 +957,24 @@ public final class StudioMainWindow: NSWindow {
                 comparisonView.afterImage = nil
                 if let analysis = photoAnalysis {
                     videoInfoLabel.stringValue = "\(photoURL.lastPathComponent) (\(analysis.width)×\(analysis.height) px)"
-                    frameInfoLabel.stringValue = "Fotoğraf: \(analysis.width)×\(analysis.height) px"
+                    frameInfoLabel.stringValue = Lf("studio.frame.photo_dims", analysis.width, analysis.height)
                     rebuildClusterCards(analysis.clusters)
                 } else {
                     videoInfoLabel.stringValue = photoURL.lastPathComponent
                     updatePhotoResolutionLabel(from: img)
-                    setClustersPlaceholder("Fotoğraftaki yüzleri görmek için 'Fotoğraftaki Kişileri Tara'ya tıklayın.")
+                    setClustersPlaceholder(L("studio.clusters.empty_photo_hint"))
                 }
             } else {
-                videoInfoLabel.stringValue = "Hedef fotoğraf seçilmedi (.png / .jpg / .heic)"
-                frameInfoLabel.stringValue = "Fotoğraf Modu — Önce / Sonra"
+                videoInfoLabel.stringValue = L("studio.lbl.photo_empty")
+                frameInfoLabel.stringValue = L("studio.frame.photo_before_after")
                 comparisonView.beforeImage = nil
                 comparisonView.afterImage = nil
-                setClustersPlaceholder("Fotoğraf tarandığında içindeki kişiler burada listelenir.")
+                setClustersPlaceholder(L("studio.clusters.empty_photo_wait"))
             }
         } else {
-            previewBtn.title = "Bu Kareyi Önizle"
-            renderBtn.title = "Videoyu Dışa Aktar"
-            analyzeTargetBtn.title = " Videodaki Kişileri Tara"
+            previewBtn.title = L("studio.btn.preview_video")
+            renderBtn.title = L("studio.btn.render_video")
+            analyzeTargetBtn.title = " \(L("studio.btn.analyze_video"))"
             frameSlider.isEnabled = true
 
             if let videoURL = selectedVideoURL {
@@ -910,19 +984,19 @@ public final class StudioMainWindow: NSWindow {
                     frameSlider.minValue = 0
                     frameSlider.maxValue = Double(max(1, analysis.total_frames - 1))
                     frameSlider.doubleValue = Double(currentFrameIndex)
-                    frameInfoLabel.stringValue = "Kare: \(currentFrameIndex) / \(analysis.total_frames) • \(analysis.duration_sec) sn"
+                    frameInfoLabel.stringValue = Lf("studio.frame.video_dur", currentFrameIndex, analysis.total_frames, analysis.duration_sec)
                     rebuildClusterCards(analysis.clusters)
                 } else {
                     videoInfoLabel.stringValue = videoURL.lastPathComponent
-                    setClustersPlaceholder("Videodaki kişiler taranıyor...")
+                    setClustersPlaceholder(L("studio.clusters.scanning_video"))
                 }
                 loadVideoFramePreview(atFrame: currentFrameIndex, immediate: true)
             } else {
-                videoInfoLabel.stringValue = "Video seçilmedi (.mp4 / .mov)"
-                frameInfoLabel.stringValue = "Kare: 0 / 0 • Süre: —"
+                videoInfoLabel.stringValue = L("studio.lbl.video_empty")
+                frameInfoLabel.stringValue = L("studio.frame.empty")
                 comparisonView.beforeImage = nil
                 comparisonView.afterImage = nil
-                setClustersPlaceholder("Video tarandığında sahnedeki benzersiz kişiler burada listelenir.")
+                setClustersPlaceholder(L("studio.clusters.empty_video_wait"))
             }
         }
     }
@@ -936,19 +1010,19 @@ public final class StudioMainWindow: NSWindow {
 
     private func updatePhotoResolutionLabel(from image: NSImage?) {
         guard let image else {
-            frameInfoLabel.stringValue = "Fotoğraf Modu"
+            frameInfoLabel.stringValue = L("studio.frame.photo_mode")
             return
         }
         if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
-            frameInfoLabel.stringValue = "Fotoğraf: \(rep.pixelsWide)×\(rep.pixelsHigh) px"
+            frameInfoLabel.stringValue = Lf("studio.frame.photo_dims", rep.pixelsWide, rep.pixelsHigh)
         } else {
-            frameInfoLabel.stringValue = "Fotoğraf: \(Int(image.size.width))×\(Int(image.size.height)) px"
+            frameInfoLabel.stringValue = Lf("studio.frame.photo_dims", Int(image.size.width), Int(image.size.height))
         }
     }
 
     @objc private func pickVideoClicked() {
         let panel = NSOpenPanel()
-        panel.title = "İşlenecek Hedef Videoyu Seçin"
+        panel.title = L("studio.panel.pick_video")
         panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, .movie]
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
@@ -967,7 +1041,7 @@ public final class StudioMainWindow: NSWindow {
 
     @objc private func pickTargetPhotoClicked() {
         let panel = NSOpenPanel()
-        panel.title = "Yüzü Değiştirilecek Hedef Fotoğrafı Seçin"
+        panel.title = L("studio.panel.pick_photo")
         panel.allowedContentTypes = [.png, .jpeg, .heic, .webP, .tiff, .bmp]
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
@@ -976,19 +1050,19 @@ public final class StudioMainWindow: NSWindow {
             personMappingSourcesByMode[true] = [:]
             personMappingSkipByMode[true] = []
             applyMode(photoMode: true)
-            setClustersPlaceholder("Fotoğraftaki yüzler taranıyor...")
+            setClustersPlaceholder(L("studio.clusters.scanning_photo"))
             analyzeTargetClicked()
         }
     }
 
     @objc private func pickSourcesClicked() {
         let panel = NSOpenPanel()
-        panel.title = "Kaynak Yüz Fotoğraflarını Seçin (Çoklu Açı Önerilir)"
+        panel.title = L("studio.panel.pick_sources")
         panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             sourceImageURLs = panel.urls
-            sourceCountLabel.stringValue = "\(sourceImageURLs.count) referans fotoğraf birleştirilecek"
+            sourceCountLabel.stringValue = Lf("studio.lbl.source_count_n", sourceImageURLs.count)
             rebuildSourceThumbnails()
         }
     }
@@ -1003,11 +1077,12 @@ public final class StudioMainWindow: NSWindow {
 
     private func analyzeSelectedPhoto() {
         guard let photoURL = selectedTargetPhotoURL else {
-            showAlert("Önce Fotoğraf Seçin", "Kişileri tespit etmek için bir hedef fotoğraf seçmelisiniz.")
+            showAlert(L("studio.alert.no_photo_scan.title"), L("studio.alert.no_photo_scan.msg"))
             return
         }
         let detector = selectedID(detectorPopup, from: detectorIDs)
-        jobStatsLabel.stringValue = "Fotoğraftaki yüzler tespit ediliyor..."
+        lastJobStatusKind = .analyzingPhoto
+        jobStatsLabel.stringValue = L("studio.job.analyzing_photo")
         Task {
             do {
                 let analysis = try await client.analyzeImage(imagePath: photoURL.path, detectorBackend: detector)
@@ -1016,14 +1091,16 @@ public final class StudioMainWindow: NSWindow {
                     self.photoAnalysis = analysis
                     if self.isPhotoMode {
                         self.videoInfoLabel.stringValue = "\(photoURL.lastPathComponent) (\(analysis.width)×\(analysis.height) px)"
-                        self.frameInfoLabel.stringValue = "Fotoğraf: \(analysis.width)×\(analysis.height) px"
+                        self.frameInfoLabel.stringValue = Lf("studio.frame.photo_dims", analysis.width, analysis.height)
                         self.rebuildClusterCards(analysis.clusters)
                     }
-                    self.jobStatsLabel.stringValue = "Fotoğrafta \(analysis.clusters.count) kişi yüzü tespit edildi."
+                    self.lastJobStatusKind = .analyzedPhoto(analysis.clusters.count)
+                    self.jobStatsLabel.stringValue = Lf("studio.job.analyzed_photo", analysis.clusters.count)
                 }
             } catch {
                 await MainActor.run {
-                    self.jobStatsLabel.stringValue = "Fotoğraf analiz hatası: \(error.localizedDescription)"
+                    self.lastJobStatusKind = .other
+                    self.jobStatsLabel.stringValue = Lf("studio.job.analyze_photo_err", error.localizedDescription)
                 }
             }
         }
@@ -1031,11 +1108,12 @@ public final class StudioMainWindow: NSWindow {
 
     @objc private func analyzeVideoClicked() {
         guard let videoURL = selectedVideoURL else {
-            showAlert("Önce Video Seçin", "Kişi kümelerini çıkarmak için bir .mp4/.mov dosyası seçmelisiniz.")
+            showAlert(L("studio.alert.no_video_scan.title"), L("studio.alert.no_video_scan.msg"))
             return
         }
         let detector = selectedID(detectorPopup, from: detectorIDs)
-        jobStatsLabel.stringValue = "Video analiz ediliyor ve yüzler kümeleniyor..."
+        lastJobStatusKind = .analyzingVideo
+        jobStatsLabel.stringValue = L("studio.job.analyzing_video")
         Task {
             do {
                 let analysis = try await client.analyzeVideo(videoPath: videoURL.path, detectorBackend: detector)
@@ -1048,17 +1126,19 @@ public final class StudioMainWindow: NSWindow {
                         self.frameSlider.minValue = 0
                         self.frameSlider.maxValue = Double(max(1, analysis.total_frames - 1))
                         self.frameSlider.doubleValue = Double(self.currentFrameIndex)
-                        self.frameInfoLabel.stringValue = "Kare: \(self.currentFrameIndex) / \(analysis.total_frames) • \(analysis.duration_sec) sn"
+                        self.frameInfoLabel.stringValue = Lf("studio.frame.video_dur", self.currentFrameIndex, analysis.total_frames, analysis.duration_sec)
                         self.rebuildClusterCards(analysis.clusters)
                         if self.comparisonView.beforeImage == nil {
                             self.loadVideoFramePreview(atFrame: self.currentFrameIndex, immediate: true)
                         }
                     }
-                    self.jobStatsLabel.stringValue = "\(analysis.clusters.count) benzersiz kişi profili tespit edildi."
+                    self.lastJobStatusKind = .analyzedVideo(analysis.clusters.count)
+                    self.jobStatsLabel.stringValue = Lf("studio.job.analyzed_video", analysis.clusters.count)
                 }
             } catch {
                 await MainActor.run {
-                    self.jobStatsLabel.stringValue = "Analiz hatası: \(error.localizedDescription)"
+                    self.lastJobStatusKind = .other
+                    self.jobStatsLabel.stringValue = Lf("studio.job.analyze_video_err", error.localizedDescription)
                 }
             }
         }
@@ -1071,7 +1151,7 @@ public final class StudioMainWindow: NSWindow {
         }
 
         if clusters.isEmpty {
-            setClustersPlaceholder(isPhotoMode ? "Bu fotoğrafta yüz tespit edilemedi." : "Bu videoda yüz tespit edilemedi.")
+            setClustersPlaceholder(isPhotoMode ? L("studio.clusters.none_photo") : L("studio.clusters.none_video"))
             return
         }
 
@@ -1098,13 +1178,13 @@ public final class StudioMainWindow: NSWindow {
                 thumbView.heightAnchor.constraint(equalToConstant: 44)
             ])
 
-            let subtitle = isPhotoMode ? "\(cl.label)" : "\(cl.label) (\(cl.appearance_count) örnek)"
+            let subtitle = isPhotoMode ? "\(cl.label)" : Lf("studio.clusters.samples", cl.label, cl.appearance_count)
             let title = NSTextField(labelWithString: subtitle)
             title.font = .systemFont(ofSize: 12, weight: .semibold)
             title.textColor = .white
 
             let assignedCount = sourcesMap[cl.cluster_id]?.count ?? 0
-            let btnTitle = assignedCount > 0 ? "\(assignedCount) Yüz Atandı ✓" : "Yüz Ata..."
+            let btnTitle = assignedCount > 0 ? Lf("studio.clusters.assigned", assignedCount) : L("studio.clusters.assign_btn")
             let assignBtn = NSButton(title: btnTitle, target: self, action: #selector(assignFaceForClusterClicked(_:)))
             assignBtn.identifier = NSUserInterfaceItemIdentifier(cl.cluster_id)
             assignBtn.bezelStyle = .rounded
@@ -1114,7 +1194,7 @@ public final class StudioMainWindow: NSWindow {
             skipToggle.identifier = NSUserInterfaceItemIdentifier(cl.cluster_id)
             skipToggle.target = self
             skipToggle.action = #selector(toggleClusterActive(_:))
-            skipToggle.toolTip = "Bu kişinin yüzünü değiştir"
+            skipToggle.toolTip = L("studio.clusters.swap_tooltip")
 
             let controlsRow = NSStackView(views: [assignBtn, skipToggle])
             controlsRow.orientation = .horizontal
@@ -1146,13 +1226,13 @@ public final class StudioMainWindow: NSWindow {
     @objc private func assignFaceForClusterClicked(_ sender: NSButton) {
         guard let clusterID = sender.identifier?.rawValue else { return }
         let panel = NSOpenPanel()
-        panel.title = "Bu Kişi İçin Hedef Kaynak Yüz Seçin"
+        panel.title = L("studio.panel.assign_face")
         panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             personMappingSourcesByMode[isPhotoMode, default: [:]][clusterID] = panel.urls
             personMappingSkipByMode[isPhotoMode, default: []].remove(clusterID)
-            sender.title = "\(panel.urls.count) Yüz Atandı ✓"
+            sender.title = Lf("studio.clusters.assigned", panel.urls.count)
         }
     }
 
@@ -1169,23 +1249,23 @@ public final class StudioMainWindow: NSWindow {
         guard !isPhotoMode else { return }
         currentFrameIndex = Int(frameSlider.doubleValue.rounded())
         let total = videoAnalysis?.total_frames ?? max(1, Int(frameSlider.maxValue.rounded()) + 1)
-        frameInfoLabel.stringValue = "Kare: \(currentFrameIndex) / \(total)"
+        frameInfoLabel.stringValue = Lf("studio.frame.video_simple", currentFrameIndex, total)
         comparisonView.afterImage = nil
         loadVideoFramePreview(atFrame: currentFrameIndex, immediate: false)
     }
 
     @objc private func ageSliderChanged() {
         let val = Int(ageSlider.doubleValue.rounded())
-        ageValueLabel.stringValue = val > 0 ? "+\(val) yıl" : "\(val) yıl"
+        ageValueLabel.stringValue = val > 0 ? Lf("studio.age.plus_years", val) : Lf("studio.age.years", val)
     }
 
     private func buildCurrentRequest(outputPath: String = "") -> SwapPipelineRequest? {
         let targetURL = isPhotoMode ? selectedTargetPhotoURL : selectedVideoURL
         guard let mediaURL = targetURL else {
             if isPhotoMode {
-                showAlert("Hedef Fotoğraf Seçilmedi", "Lütfen önce yüzü değiştirilecek hedef fotoğrafı seçin.")
+                showAlert(L("studio.alert.no_photo.title"), L("studio.alert.no_photo.msg"))
             } else {
-                showAlert("Video Seçilmedi", "Lütfen önce işlenecek videoyu seçin.")
+                showAlert(L("studio.alert.no_video.title"), L("studio.alert.no_video.msg"))
             }
             return nil
         }
@@ -1196,7 +1276,7 @@ public final class StudioMainWindow: NSWindow {
 
         let hasAnyMapping = !(activeAnalysis?.clusters.isEmpty ?? true) && !activeSourcesMap.isEmpty
         if sourceImageURLs.isEmpty && !hasAnyMapping {
-            showAlert("Kaynak Yüz Eksik", "Lütfen en az bir kaynak yüz fotoğrafı seçin.")
+            showAlert(L("studio.alert.no_source.title"), L("studio.alert.no_source.msg"))
             return nil
         }
 
@@ -1263,19 +1343,20 @@ public final class StudioMainWindow: NSWindow {
         previewBtn.isEnabled = false
 
         if isPhotoMode {
-            jobStatsLabel.stringValue = "Fotoğraf yüz değiştirme önizlemesi hazırlanıyor..."
+            lastJobStatusKind = .other
+            jobStatsLabel.stringValue = L("studio.job.preview_photo_busy")
             Task {
                 do {
                     let res = try await client.swapPhoto(request: req)
                     await MainActor.run {
                         self.applyPreviewImages(beforeB64: res.before_png_b64, afterB64: res.after_png_b64)
-                        self.frameInfoLabel.stringValue = "Fotoğraf • \(Int(res.elapsed_ms.rounded())) ms"
-                        self.jobStatsLabel.stringValue = "Fotoğraf önizlemesi tamamlandı: \(res.swapped_faces) yüz değiştirildi (\(res.elapsed_ms) ms)."
+                        self.frameInfoLabel.stringValue = Lf("studio.frame.photo_ms", Int(res.elapsed_ms.rounded()))
+                        self.jobStatsLabel.stringValue = Lf("studio.job.preview_photo_done", res.swapped_faces, res.elapsed_ms)
                         self.previewBtn.isEnabled = true
                     }
                 } catch {
                     await MainActor.run {
-                        self.jobStatsLabel.stringValue = "Fotoğraf önizleme hatası: \(error.localizedDescription)"
+                        self.jobStatsLabel.stringValue = Lf("studio.job.preview_photo_err", error.localizedDescription)
                         self.previewBtn.isEnabled = true
                     }
                 }
@@ -1283,19 +1364,20 @@ public final class StudioMainWindow: NSWindow {
             return
         }
 
-        jobStatsLabel.stringValue = "Kare \(req.frame_index) işleniyor..."
+        lastJobStatusKind = .other
+        jobStatsLabel.stringValue = Lf("studio.job.preview_frame_busy", req.frame_index)
         Task {
             do {
                 let res = try await client.previewFrame(request: req)
                 await MainActor.run {
                     self.applyPreviewImages(beforeB64: res.before_png_b64, afterB64: res.after_png_b64)
-                    self.frameInfoLabel.stringValue = "Kare: \(res.frame_index) • \(Int(res.elapsed_ms.rounded())) ms"
-                    self.jobStatsLabel.stringValue = "Önizleme tamamlandı: \(res.swapped_faces) yüz değiştirildi (\(res.elapsed_ms) ms)."
+                    self.frameInfoLabel.stringValue = Lf("studio.frame.video_ms", res.frame_index, Int(res.elapsed_ms.rounded()))
+                    self.jobStatsLabel.stringValue = Lf("studio.job.preview_frame_done", res.swapped_faces, res.elapsed_ms)
                     self.previewBtn.isEnabled = true
                 }
             } catch {
                 await MainActor.run {
-                    self.jobStatsLabel.stringValue = "Önizleme hatası: \(error.localizedDescription)"
+                    self.jobStatsLabel.stringValue = Lf("studio.job.preview_frame_err", error.localizedDescription)
                     self.previewBtn.isEnabled = true
                 }
             }
@@ -1309,12 +1391,12 @@ public final class StudioMainWindow: NSWindow {
         }
 
         guard let videoURL = selectedVideoURL else {
-            showAlert("Video Seçilmedi", "Lütfen önce hedef videoyu seçin.")
+            showAlert(L("studio.alert.no_video.title"), L("studio.alert.no_video.msg"))
             return
         }
 
         let savePanel = NSSavePanel()
-        savePanel.title = "Çıktı Videosunu Kaydet"
+        savePanel.title = L("studio.panel.save_video")
         savePanel.allowedContentTypes = [.mpeg4Movie]
         let base = videoURL.deletingPathExtension().lastPathComponent
         savePanel.nameFieldStringValue = "\(base)_FaceForge.mp4"
@@ -1325,7 +1407,8 @@ public final class StudioMainWindow: NSWindow {
         renderBtn.isEnabled = false
         cancelBtn.isHidden = false
         progressBar.doubleValue = 0
-        jobStatsLabel.stringValue = "Sıfır-disk akış işleme başlatılıyor..."
+        lastJobStatusKind = .other
+        jobStatsLabel.stringValue = L("studio.job.render_starting")
 
         Task {
             do {
@@ -1336,7 +1419,7 @@ public final class StudioMainWindow: NSWindow {
                 }
             } catch {
                 await MainActor.run {
-                    self.jobStatsLabel.stringValue = "Başlatma hatası: \(error.localizedDescription)"
+                    self.jobStatsLabel.stringValue = Lf("studio.job.render_start_err", error.localizedDescription)
                     self.renderBtn.isEnabled = true
                     self.cancelBtn.isHidden = true
                 }
@@ -1346,12 +1429,12 @@ public final class StudioMainWindow: NSWindow {
 
     private func exportSwappedPhoto() {
         guard let photoURL = selectedTargetPhotoURL else {
-            showAlert("Hedef Fotoğraf Seçilmedi", "Lütfen önce yüzü değiştirilecek hedef fotoğrafı seçin.")
+            showAlert(L("studio.alert.no_photo.title"), L("studio.alert.no_photo.msg"))
             return
         }
 
         let savePanel = NSSavePanel()
-        savePanel.title = "Yüzü Değiştirilmiş Fotoğrafı Kaydet"
+        savePanel.title = L("studio.panel.save_photo")
         savePanel.allowedContentTypes = [.png, .jpeg]
         let base = photoURL.deletingPathExtension().lastPathComponent
         savePanel.nameFieldStringValue = "\(base)_FaceForge.png"
@@ -1362,7 +1445,8 @@ public final class StudioMainWindow: NSWindow {
         renderBtn.isEnabled = false
         previewBtn.isEnabled = false
         progressBar.doubleValue = 35
-        jobStatsLabel.stringValue = "Tam çözünürlüklü fotoğraf işleniyor ve kaydediliyor..."
+        lastJobStatusKind = .other
+        jobStatsLabel.stringValue = L("studio.job.photo_export_busy")
 
         Task {
             do {
@@ -1371,8 +1455,8 @@ public final class StudioMainWindow: NSWindow {
                     self.applyPreviewImages(beforeB64: res.before_png_b64, afterB64: res.after_png_b64)
                     self.progressBar.doubleValue = 100.0
                     let savedURL = URL(fileURLWithPath: res.output_path ?? outURL.path)
-                    self.frameInfoLabel.stringValue = "Fotoğraf • \(Int(res.elapsed_ms.rounded())) ms"
-                    self.jobStatsLabel.stringValue = "Fotoğraf kaydedildi: \(res.swapped_faces) yüz (\(res.elapsed_ms) ms) → \(savedURL.lastPathComponent)"
+                    self.frameInfoLabel.stringValue = Lf("studio.frame.photo_ms", Int(res.elapsed_ms.rounded()))
+                    self.jobStatsLabel.stringValue = Lf("studio.job.photo_export_done", res.swapped_faces, res.elapsed_ms, savedURL.lastPathComponent)
                     self.renderBtn.isEnabled = true
                     self.previewBtn.isEnabled = true
                     NSWorkspace.shared.activateFileViewerSelecting([savedURL])
@@ -1380,7 +1464,7 @@ public final class StudioMainWindow: NSWindow {
             } catch {
                 await MainActor.run {
                     self.progressBar.doubleValue = 0
-                    self.jobStatsLabel.stringValue = "Fotoğraf kaydetme hatası: \(error.localizedDescription)"
+                    self.jobStatsLabel.stringValue = Lf("studio.job.photo_export_err", error.localizedDescription)
                     self.renderBtn.isEnabled = true
                     self.previewBtn.isEnabled = true
                 }
@@ -1405,20 +1489,26 @@ public final class StudioMainWindow: NSWindow {
                     let total = max(1, status.total_frames)
                     let pct = min(100.0, Double(status.processed_frames) / Double(total) * 100.0)
                     self.progressBar.doubleValue = pct
-                    self.jobStatsLabel.stringValue = "İşleniyor: \(status.processed_frames)/\(total) kare (%\(Int(pct.rounded()))) • Hız: \(status.fps) FPS"
+                    self.lastJobStatusKind = .other
+                    self.jobStatsLabel.stringValue = Lf("studio.job.progress", status.processed_frames, total, Int(pct.rounded()), status.fps)
 
                     if status.status == "completed" {
                         self.pollTimer?.invalidate()
                         self.renderBtn.isEnabled = true
                         self.cancelBtn.isHidden = true
                         self.progressBar.doubleValue = 100.0
-                        self.jobStatsLabel.stringValue = "Tamamlandı: \(status.processed_frames) kare, \(status.elapsed_sec) sn (Ortalama \(status.fps) FPS) → \(URL(fileURLWithPath: status.output_path).lastPathComponent)"
+                        self.jobStatsLabel.stringValue = Lf("studio.job.completed", status.processed_frames, status.elapsed_sec, status.fps, URL(fileURLWithPath: status.output_path).lastPathComponent)
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: status.output_path)])
                     } else if status.status == "failed" || status.status == "cancelled" {
                         self.pollTimer?.invalidate()
                         self.renderBtn.isEnabled = true
                         self.cancelBtn.isHidden = true
-                        self.jobStatsLabel.stringValue = status.status == "cancelled" ? "Kullanıcı tarafından iptal edildi." : "Hata: \(status.error ?? "Bilinmeyen hata")"
+                        if status.status == "cancelled" {
+                            self.lastJobStatusKind = .cancelled
+                            self.jobStatsLabel.stringValue = L("studio.job.cancelled")
+                        } else {
+                            self.jobStatsLabel.stringValue = Lf("studio.job.failed", status.error ?? L("common.unknown_error"))
+                        }
                     }
                 }
             }
@@ -1434,17 +1524,18 @@ public final class StudioMainWindow: NSWindow {
     }
 
     private func downloadOptionalLipSync(modelID: String) {
-        jobStatsLabel.stringValue = "\(modelID) ağırlıkları indiriliyor (büyük dosya, arka planda devam eder)..."
+        lastJobStatusKind = .other
+        jobStatsLabel.stringValue = Lf("studio.job.downloading", modelID)
         Task {
             do {
                 try await client.downloadModel(modelID: modelID)
                 await MainActor.run {
-                    self.jobStatsLabel.stringValue = "\(modelID) indirildi ve kullanıma hazır."
+                    self.jobStatsLabel.stringValue = Lf("studio.job.downloaded", modelID)
                     self.bootBackend()
                 }
             } catch {
                 await MainActor.run {
-                    self.jobStatsLabel.stringValue = "İndirme hatası (\(modelID)): \(error.localizedDescription)"
+                    self.jobStatsLabel.stringValue = Lf("studio.job.download_err", modelID, error.localizedDescription)
                 }
             }
         }
@@ -1455,8 +1546,96 @@ public final class StudioMainWindow: NSWindow {
         alert.alertStyle = .informational
         alert.messageText = title
         alert.informativeText = message
-        alert.addButton(withTitle: "Tamam")
+        alert.addButton(withTitle: L("common.ok"))
         alert.beginSheetModal(for: self)
+    }
+
+    public func applyLocalization() {
+        title = L("studio.window.title")
+        languageController.syncFromCurrentLanguage()
+
+        modeSegment.setLabel(L("studio.tab.video"), forSegment: 0)
+        modeSegment.setLabel(L("studio.tab.photo"), forSegment: 1)
+        modeSegment.setLabel(L("studio.tab.live"), forSegment: 2)
+
+        cancelBtn.title = L("common.cancel")
+        previewBtn.title = isPhotoMode ? L("studio.btn.preview_photo") : L("studio.btn.preview_video")
+        renderBtn.title = isPhotoMode ? L("studio.btn.render_photo") : L("studio.btn.render_video")
+        analyzeTargetBtn.title = " \(L(isPhotoMode ? "studio.btn.analyze_photo" : "studio.btn.analyze_video"))"
+
+        if let port = backendReadyPort {
+            statusLabel.stringValue = Lf("studio.status.ready", port)
+        } else {
+            statusLabel.stringValue = L("studio.status.booting")
+        }
+
+        for updater in localizationUpdaters {
+            updater()
+        }
+
+        populatePopup(swapperPopup, items: swapperIDs, preserveSelection: true)
+        populatePopup(pixelBoostPopup, items: pixelBoostIDs, preserveSelection: true)
+        populatePopup(detectorPopup, items: detectorIDs, preserveSelection: true)
+        populatePopup(xsegModePopup, items: xsegModeIDs, preserveSelection: true)
+        populatePopup(bisenetModelPopup, items: bisenetModelIDs, preserveSelection: true)
+        populatePopup(areaMaskPopup, items: areaMaskIDs, preserveSelection: true)
+        populatePopup(restorerPopup, items: restorerIDs, preserveSelection: true)
+        populatePopup(encoderPopup, items: encoderIDs, preserveSelection: true)
+
+        sourceCountLabel.stringValue = sourceImageURLs.isEmpty
+            ? L("studio.lbl.source_count_zero")
+            : Lf("studio.lbl.source_count_n", sourceImageURLs.count)
+        if sourceImageURLs.isEmpty {
+            rebuildSourceThumbnails()
+        }
+
+        ageSliderChanged()
+        updateLipsyncStatusLabel()
+
+        if isPhotoMode {
+            if selectedTargetPhotoURL == nil {
+                videoInfoLabel.stringValue = L("studio.lbl.photo_empty")
+                frameInfoLabel.stringValue = L("studio.frame.photo_before_after")
+                setClustersPlaceholder(L("studio.clusters.empty_photo_wait"))
+            } else if let analysis = photoAnalysis {
+                rebuildClusterCards(analysis.clusters)
+                frameInfoLabel.stringValue = Lf("studio.frame.photo_dims", analysis.width, analysis.height)
+            } else {
+                setClustersPlaceholder(L("studio.clusters.empty_photo_hint"))
+            }
+        } else {
+            if selectedVideoURL == nil {
+                videoInfoLabel.stringValue = L("studio.lbl.video_empty")
+                frameInfoLabel.stringValue = L("studio.frame.empty")
+                setClustersPlaceholder(L("studio.clusters.empty_video_wait"))
+            } else if let analysis = videoAnalysis {
+                rebuildClusterCards(analysis.clusters)
+                frameInfoLabel.stringValue = Lf("studio.frame.video_dur", currentFrameIndex, analysis.total_frames, analysis.duration_sec)
+            } else {
+                setClustersPlaceholder(L("studio.clusters.scanning_video"))
+            }
+        }
+
+        switch lastJobStatusKind {
+        case .readyDefault:
+            jobStatsLabel.stringValue = L("studio.job.ready_default")
+        case .decodeFallback:
+            jobStatsLabel.stringValue = L("studio.job.decode_fallback")
+        case .analyzingPhoto:
+            jobStatsLabel.stringValue = L("studio.job.analyzing_photo")
+        case .analyzedPhoto(let count):
+            jobStatsLabel.stringValue = Lf("studio.job.analyzed_photo", count)
+        case .analyzingVideo:
+            jobStatsLabel.stringValue = L("studio.job.analyzing_video")
+        case .analyzedVideo(let count):
+            jobStatsLabel.stringValue = Lf("studio.job.analyzed_video", count)
+        case .cancelled:
+            jobStatsLabel.stringValue = L("studio.job.cancelled")
+        case .other:
+            break
+        }
+
+        comparisonView.needsDisplay = true
     }
 }
 

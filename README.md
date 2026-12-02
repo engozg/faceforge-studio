@@ -6,10 +6,11 @@
 
 **Apple Silicon (M1–M5) için %100 Yerel, Çevrimdışı AI Video, Fotoğraf ve Canlı Kamera Yüz Değiştirme Stüdyosu**
 
-[![Platform](https://img.shields.io/badge/macOS-14.0%2B%20Apple%20Silicon-0A84FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/engozg/faceforge-studio/releases/tag/v1.0.0)
-[![Swift](https://img.shields.io/badge/Swift-AppKit%20%2B%20Metal-F05138?style=for-the-badge&logo=swift&logoColor=white)](#mimari)
-[![CoreML](https://img.shields.io/badge/CoreML%20%2B%20MPS-GPU%20%2B%20ANE-7C3AED?style=for-the-badge)](#apple-silicon-optimizasyonları)
-[![Release](https://img.shields.io/badge/Release-v1.0.0%20(.dmg%20%2F%20.zip)-10B981?style=for-the-badge)](https://github.com/engozg/faceforge-studio/releases/tag/v1.0.0)
+[![Platform](https://img.shields.io/badge/macOS-14.0%2B%20Apple%20Silicon-0A84FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/engozg/faceforge-studio/releases/latest)
+[![Swift](https://img.shields.io/badge/Swift-AppKit%20%2B%20Metal-F05138?style=for-the-badge&logo=swift&logoColor=white)](#mimari--apple-silicon-optimizasyonları)
+[![CoreML](https://img.shields.io/badge/CoreML%20%2B%20MPS-GPU%20%2B%20ANE-7C3AED?style=for-the-badge)](#apple-silicon-coreml-hızlandırmaları)
+[![Languages](https://img.shields.io/badge/Diller-6%20(TR%2FEN%2FDE%2FES%2FFR%2FIT)-0EA5E9?style=for-the-badge)](#çoklu-dil-desteği-6-dil)
+[![Release](https://img.shields.io/badge/Release-v1.1.0%20(.dmg%20%2F%20.zip)-10B981?style=for-the-badge)](https://github.com/engozg/faceforge-studio/releases/latest)
 
 [Özellikler](#öne-çıkan-özellikler) • [Arayüz Vitrini](#arayüz-vitrini) • [Mimari](#mimari) • [Performans](#ölçülen-apple-m5-max-performansı) • [Model Havuzu](#model-havuzu) • [Kurulum](#derleme-ve-kurulum)
 
@@ -36,6 +37,15 @@
 | **🎭 Maske & Renk** | `XSeg (1/2/3 + Ensemble)`, `BiSeNet (ResNet-18/34)`, zor sahnelerde `SAM 2.1`, gözlük/göz/ağız koruma, cilt-odaklı CIE-LAB renk uyumu ve **Ters-Afin Poisson Harmanlama** |
 | **🎞️ Sıfır-Disk VideoToolbox** | Diske geçici PNG yazmadan bellek içi boru hattı, Apple donanım `h264_videotoolbox` / `hevc_videotoolbox` kodlama ve orijinal sesi kayıpsız aktarma (`-c:a copy`) |
 | **✨ Yaratıcı Modüller** | `FRAN` yaş değiştirme (`-25` / `+40` yıl), `LivePortrait` ifade aktarımı ve isteğe bağlı yerel `MuseTalk` / `LatentSync` dudak senkronu |
+| **🌐 6 Dil Anlık Geçiş** | Yeniden başlatma gerektirmeden **Türkçe, English, Deutsch, Español, Français, Italiano** arayüz ve sistem dili otomatik algılama |
+
+---
+
+## Çoklu Dil Desteği (6 Dil)
+
+Sağ üstteki `🌐` dil seçiciden veya macOS menü çubuğundaki **Dil / Language** menüsünden Video, Fotoğraf ve Canlı Kamera sekmelerinin tamamını anlık olarak değiştirebilirsiniz:
+
+🇹🇷 **Türkçe (`TR`)** • 🇬🇧 **English (`EN`)** • 🇩🇪 **Deutsch (`DE`)** • 🇪🇸 **Español (`ES`)** • 🇫🇷 **Français (`FR`)** • 🇮🇹 **Italiano (`IT`)**
 
 ---
 
@@ -110,7 +120,7 @@ flowchart LR
 ## Derleme ve Kurulum
 
 ### Hazır Kurulum (Önerilen)
-[v1.0.0 Releases](https://github.com/engozg/faceforge-studio/releases/tag/v1.0.0) sayfasından **`FaceForge-Studio-v1.0.0-macOS-arm64.dmg`** (40.8 MB) veya **`.zip`** dosyasını indirin.
+[v1.1.0 Releases](https://github.com/engozg/faceforge-studio/releases/latest) sayfasından **`FaceForge-Studio-v1.1.0-macOS-arm64.dmg`** veya **`.zip`** dosyasını indirin.
 
 ### Kaynaktan Derleme
 > [!TIP]
@@ -128,5 +138,5 @@ cd FaceForgeStudio
 
 **Doğrulanan Test Kapsamı:**
 - Python Birim & Boru Hattı Testleri (`tests/test_backend_pipeline.py` + `tests/test_live_backend.py`): **13/13 geçti**
-- Swift Çekirdek & Arayüz Testleri (`tests/FaceForgeStudioTests/StudioCoreTests.swift`): **7/7 geçti**
+- Swift Çekirdek, Arayüz & 6-Dil Yerelleştirme Testleri (`Tests/FaceForgeStudioTests/StudioCoreTests.swift`): **8/8 geçti**
 - Kod İmzalama: `codesign --verify --deep --strict` ve `plutil -lint` doğrulandı (`65 MB` uygulama paketi).
